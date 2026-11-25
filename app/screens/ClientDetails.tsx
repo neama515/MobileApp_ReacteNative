@@ -513,6 +513,20 @@ export default function ClientDetails() {
 
   console.log(bands);
 
+  const showInvoiceSaveError = (error: unknown, stage: "save" | "sync" = "save") => {
+    const firebaseError = error as { code?: string; message?: string };
+    const code = firebaseError?.code;
+    const detail = [code, firebaseError?.message].filter(Boolean).join(" — ");
+    const isNetworkError = ["unavailable", "deadline-exceeded", "network-request-failed"].includes(code || "");
+    const title = stage === "sync" ? "تم حفظ الفاتورة، لكن المزامنة فشلت" : "تعذر حفظ الفاتورة";
+    const message = stage === "sync"
+      ? "الفاتورة محفوظة، لكن إجمالي مديونية العميل لم يتحدث. حاول مرة أخرى عند استقرار الإنترنت."
+      : isNetworkError
+        ? "تعذر الاتصال بالخادم. تأكد من الإنترنت وحاول مرة أخرى. لو الفاتورة ظهرت في القائمة، لا تحفظها مرة ثانية."
+        : "حصلت مشكلة أثناء حفظ الفاتورة. راجع التفاصيل وحاول مرة أخرى.";
+    Alert.alert(title, detail ? `${message}\n\nالتفاصيل: ${detail}` : message);
+  };
+
   // create new invoice
   const createInvoice = async () => {
     try {
@@ -545,7 +559,6 @@ export default function ClientDetails() {
         collection(db, "clients", clientId, "invoices"),
         newInvoice,
       );
-      await syncClientRemainingAmount(clientId);
 
       setInvoices((prev) => [{ id: docRef.id, ...newInvoice }, ...prev]);
 
@@ -555,8 +568,14 @@ export default function ClientDetails() {
       setPaymentDate(new Date().toISOString().split("T")[0]);
       setQtyInputs({});
       setInvoiceNumber("");
+
+      void syncClientRemainingAmount(clientId).catch((syncError) => {
+        console.error("Invoice saved, but remaining amount sync failed:", syncError);
+        showInvoiceSaveError(syncError, "sync");
+      });
     } catch (error) {
       console.error("Error creating invoice:", error);
+      showInvoiceSaveError(error);
     }
   };
 
@@ -988,11 +1007,16 @@ export default function ClientDetails() {
       date: new Date(invoiceDate).toLocaleDateString(),
     };
 
-    await updateDoc(
-      doc(db, "clients", clientId, "invoices", editSelectedInvoiceItem.id),
-      updatedInvoice,
-    );
-    await syncClientRemainingAmount(clientId);
+    try {
+      await updateDoc(
+        doc(db, "clients", clientId, "invoices", editSelectedInvoiceItem.id),
+        updatedInvoice,
+      );
+    } catch (error) {
+      console.error("Error updating invoice:", error);
+      showInvoiceSaveError(error);
+      return;
+    }
 
     setInvoices((prev) =>
       prev.map((inv) =>
@@ -1006,6 +1030,11 @@ export default function ClientDetails() {
     setEditSelectedInvoice(false);
     setQtyInputs({});
     setInvoiceNumber("");
+
+    void syncClientRemainingAmount(clientId).catch((syncError) => {
+      console.error("Invoice updated, but remaining amount sync failed:", syncError);
+      showInvoiceSaveError(syncError, "sync");
+    });
   };
 
   // function to transfer Remaining of any invoice To LastInvoice
