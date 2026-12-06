@@ -470,6 +470,11 @@ export default function ClientDetails() {
 
   const calculateTotal = (items: InvoiceItem[]) =>
     items.reduce((sum, item) => sum + item.price * item.qty, 0);
+  // Firestore rejects undefined values, while an item's unit is optional.
+  const getInvoiceItemsForSave = (items: InvoiceItem[]) =>
+    items.map(({ type, ...item }) =>
+      type === undefined ? item : { ...item, type },
+    );
   // calc total of payments of an invoice
   const getPaidAmount = (invoice: Invoice) =>
     (invoice.payments || []).reduce((sum, p) => sum + p.amount, 0);
@@ -548,7 +553,7 @@ export default function ClientDetails() {
       const newInvoice = {
         number: invoiceNumber,
         date: new Date().toLocaleDateString(),
-        items: selectedInvoiceItems,
+        items: getInvoiceItemsForSave(selectedInvoiceItems),
         createdAt: Date.now(),
         total,
         payments,
@@ -1001,7 +1006,7 @@ export default function ClientDetails() {
     const updatedInvoice = {
       ...editSelectedInvoiceItem,
       number: invoiceNumber,
-      items: selectedInvoiceItems,
+      items: getInvoiceItemsForSave(selectedInvoiceItems),
       total: newTotal,
       remaining,
       date: new Date(invoiceDate).toLocaleDateString(),
@@ -1667,8 +1672,9 @@ export default function ClientDetails() {
               placeholderTextColor="#000"
               value={newBandPrice}
               onChangeText={setNewBandPrice}
-              keyboardType="numeric"
-              style={styles.input}
+              keyboardType="decimal-pad"
+              autoCorrect={false}
+              style={[styles.input, { textAlign: "left", writingDirection: "ltr" }]}
             />
             <View style={{ flexDirection: "row-reverse", justifyContent: "flex-start", gap: 10, marginBottom: 7 }}>
               {(["عدد", "كيلو"] as const).map((type) => (
