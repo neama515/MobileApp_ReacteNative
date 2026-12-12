@@ -1,8 +1,9 @@
 import { useFocusEffect, useRouter } from "expo-router";
 import { collection, getDocs, query, where } from "firebase/firestore";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   Text,
   TextInput,
@@ -14,6 +15,8 @@ import { useLoading } from "../../context/LoadingContext";
 import { styles } from "../../style/styles";
 import { db } from "../firebase/firebase";
 import { scheduleDebtReminder } from "../services/debtNotifications";
+import { formatErrorForUser } from "../utils/errorHandling";
+import { matchesSearchText, normalizeSearchText } from "../utils/search";
 
 type Debtor = {
   id: string;
@@ -64,6 +67,7 @@ export default function Debts() {
       await scheduleDebtReminder(debtors);
     } catch (error) {
       console.error("Error loading debts", error);
+      Alert.alert("تعذر تحميل المديونيات", formatErrorForUser(error));
     } finally {
       setLoading(false);
     }
@@ -71,17 +75,14 @@ export default function Debts() {
 
 
   const filteredGroups = useMemo(() => {
-    const searchText = search.trim().toLocaleLowerCase("ar");
+    const searchText = normalizeSearchText(search);
     if (!searchText) return groups;
 
     return groups
       .map((group) => {
-        const countryMatches = group.country.toLocaleLowerCase("ar").includes(searchText);
-        const debtors = countryMatches
-          ? group.debtors
-          : group.debtors.filter((debtor) =>
-              debtor.name.toLocaleLowerCase("ar").includes(searchText),
-            );
+        const debtors = group.debtors.filter((debtor) =>
+          matchesSearchText(`${debtor.name} ${group.country}`, searchText),
+        );
 
         return {
           ...group,
@@ -147,7 +148,7 @@ export default function Debts() {
           }}
           ListEmptyComponent={
             <Text style={styles.emptyText}>
-              {search ? "لا توجد نتائج مطابقة" : "لا توجد مديونيات حالياً"}
+              {search.trim() ? "لا توجد نتائج مطابقة" : "لا توجد مديونيات حالياً"}
             </Text>
           }
           renderItem={({ item: group }) => (

@@ -10,6 +10,7 @@ import {
 } from "react-native";
 import { AuthContext } from "../context/AuthContext";
 import { styles } from "../style/styles";
+import { formatErrorForUser } from "./utils/errorHandling";
 
 export default function Index() {
   const [email, setEmail] = useState("");
@@ -22,10 +23,10 @@ export default function Index() {
 
   const handleLogin = async () => {
     try {
-      await login(email, password);
+      if (!await login(email, password)) return;
       router.replace("/(tabs)/home");
     } catch (error: any) {
-      Alert.alert("خطأ", error.message);
+      Alert.alert("تعذر تسجيل الدخول", formatErrorForUser(error));
     }
   };
 

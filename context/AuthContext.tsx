@@ -14,9 +14,9 @@ import { auth } from "../app/firebase/firebase";
 
 interface AuthContextType {
   user: User | null;
-  register: (email: string, password: string) => Promise<void>;
-  login: (email: string, password: string) => Promise<void>;
-  logout: () => Promise<void>;
+  register: (email: string, password: string) => Promise<boolean>;
+  login: (email: string, password: string) => Promise<boolean>;
+  logout: () => Promise<boolean>;
   loading: boolean;
 }
 
@@ -60,9 +60,10 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
  
   const register = async (email: string, password: string) => {
-    await runWithLoading("جاري إنشاء الحساب...", () =>
+    const result = await runWithLoading("جاري إنشاء الحساب...", () =>
       createUserWithEmailAndPassword(auth, email, password),
     );
+    return !!result;
   };
 
   const login = async (email: string, password: string) => {
@@ -71,6 +72,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         "جاري تسجيل الدخول...",
         () => signInWithEmailAndPassword(auth, email, password),
       );
+      if (!userCredential) return false;
       const currentUser = userCredential.user;
       if (currentUser) {
         const token = await currentUser.getIdToken(); 
@@ -78,6 +80,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
           await SecureStore.setItemAsync("userToken", token);
         }
       }
+      return !!currentUser;
 
     } catch (error: any) {
       console.error("Login error:", error.message);
@@ -87,12 +90,17 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
 
   const logout = async () => {
-    await runWithLoading("جاري تسجيل الخروج...", () => signOut(auth));
+    const signedOut = await runWithLoading("جاري تسجيل الخروج...", async () => {
+      await signOut(auth);
+      return true;
+    });
+    if (!signedOut) return false;
     if (supportsSecureStore) {
       await SecureStore.deleteItemAsync("user");
     }
 
     setUser(null); 
+    return true;
   };
 
 

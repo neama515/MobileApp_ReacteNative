@@ -1,6 +1,7 @@
 import React, { createContext, ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import * as Network from "expo-network";
-import { ActivityIndicator, Modal, Text, View } from "react-native";
+import { ActivityIndicator, Alert, Modal, Text, View } from "react-native";
+import { formatErrorForUser } from "../app/utils/errorHandling";
 
 type LoadingContextValue = {
   runWithLoading: <T>(message: string, operation: () => Promise<T>) => Promise<T>;
@@ -50,6 +51,10 @@ export function LoadingProvider({ children }: { children: ReactNode }) {
     setVisible(true);
     try {
       return await operation();
+    } catch (error) {
+      console.error(`Operation failed: ${label}`, error);
+      Alert.alert("حصل خطأ", formatErrorForUser(error));
+      return undefined as Awaited<ReturnType<typeof operation>>;
     } finally {
       pendingOperations.current = Math.max(0, pendingOperations.current - 1);
       if (pendingOperations.current === 0) {

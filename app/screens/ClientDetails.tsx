@@ -13,13 +13,16 @@ import {
   doc,
   getDoc,
   getDocs,
+  increment,
   query,
+  setDoc,
   updateDoc,
   where,
   writeBatch,
 } from "firebase/firestore";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  BackHandler,
   Alert,
   FlatList,
   Modal,
@@ -31,12 +34,14 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
-import type { ViewInstance } from "react-native";
+import type { TextInputInstance, ViewInstance } from "react-native";
 import { captureRef } from "react-native-view-shot";
 import { useAuth } from "../../context/AuthContext";
 import { useLoading } from "../../context/LoadingContext";
 import { styles } from "../../style/styles";
 import { db } from "../firebase/firebase";
+import { formatErrorForUser } from "../utils/errorHandling";
+import { matchesNormalizedSearch, normalizeSearchText } from "../utils/search";
 
 type Band = {
   id: string;
@@ -45,6 +50,18 @@ type Band = {
   type?: "كيلو" | "عدد";
 };
 type InvoiceItem = Band & { qty: number };
+const normalizeBandName = (value: string) => value.trim().toLocaleLowerCase();
+const getCatalogDocId = (userId: string, bandName: string) =>
+  encodeURIComponent(`${userId}__${normalizeBandName(bandName)}`);
+const getCatalogMarkerId = (userId: string) =>
+  userId;
+const getCatalogRevisionKey = (userId: string) => `itemCatalogRevision:${userId}`;
+const yieldToUI = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+const bumpCachedCatalogRevision = async (userId: string) => {
+  const key = getCatalogRevisionKey(userId);
+  const revision = Number(await AsyncStorage.getItem(key) || 0);
+  await AsyncStorage.setItem(key, String(revision + 1));
+};
 type PaymentMethod =
   | "نقدا"
   | "بنك"
@@ -113,7 +130,10 @@ export default function ClientDetails() {
 
   //Bands
   const [bands, setBands] = useState<Band[]>([]);
-  const [newBandName, setNewBandName] = useState("");
+  const newBandNameRef = useRef("");
+  const bandNameInputRef = useRef<TextInputInstance>(null);
+  const [catalogSearchTerm, setCatalogSearchTerm] = useState("");
+  const catalogSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [newBandPrice, setNewBandPrice] = useState("");
   const [newBandType, setNewBandType] = useState<Band["type"]>();
   const [catalogBands, setCatalogBands] = useState<Band[]>([]);
@@ -122,6 +142,62 @@ export default function ClientDetails() {
   const [catalogManagementSearch, setCatalogManagementSearch] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
   const [qtyInputs, setQtyInputs] = useState<{ [key: string]: string }>({});
+  const catalogSearchIndex = useMemo(
+    () => activeTab === "bands" && (catalogVisible || catalogManagementVisible)
+      ? catalogBands.map((band) => ({
+          band,
+          normalizedName: normalizeSearchText(band.name),
+          normalizedKey: normalizeBandName(band.name),
+        }))
+      : [],
+    [activeTab, catalogBands, catalogManagementVisible, catalogVisible],
+  );
+  const clientBandsSearchIndex = useMemo(
+    () => activeTab === "bands"
+      ? bands.map((band) => ({ band, normalizedName: normalizeSearchText(band.name) }))
+      : [],
+    [activeTab, bands],
+  );
+  const clientBandNames = useMemo(
+    () => catalogVisible ? new Set(bands.map((band) => normalizeBandName(band.name))) : new Set<string>(),
+    [bands, catalogVisible],
+  );
+  const catalogSearchWords = useMemo(
+    () => normalizeSearchText(catalogSearchTerm).split(" ").filter(Boolean),
+    [catalogSearchTerm],
+  );
+  const invoiceBandSearchWords = useMemo(
+    () => normalizeSearchText(searchTerm).split(" ").filter(Boolean),
+    [searchTerm],
+  );
+  const catalogManagementSearchWords = useMemo(
+    () => normalizeSearchText(catalogManagementSearch).split(" ").filter(Boolean),
+    [catalogManagementSearch],
+  );
+  const filteredCatalogSuggestions = useMemo(
+    () => catalogVisible ? catalogSearchIndex
+      .filter(({ normalizedKey, normalizedName }) =>
+        !clientBandNames.has(normalizedKey) &&
+        matchesNormalizedSearch(normalizedName, catalogSearchWords),
+      )
+      .map(({ band }) => band) : [],
+    [catalogSearchIndex, catalogSearchWords, catalogVisible, clientBandNames],
+  );
+  const filteredClientBands = useMemo(
+    () => clientBandsSearchIndex
+      .filter(({ normalizedName }) => matchesNormalizedSearch(normalizedName, invoiceBandSearchWords))
+      .map(({ band }) => band),
+    [clientBandsSearchIndex, invoiceBandSearchWords],
+  );
+  const filteredCatalogManagement = useMemo(
+    () => catalogManagementVisible ? catalogSearchIndex
+      .filter(({ normalizedName }) => matchesNormalizedSearch(normalizedName, catalogManagementSearchWords))
+      .map(({ band }) => band) : [],
+    [catalogManagementVisible, catalogSearchIndex, catalogManagementSearchWords],
+  );
+  useEffect(() => () => {
+    if (catalogSearchTimerRef.current) clearTimeout(catalogSearchTimerRef.current);
+  }, []);
 
   // Edit band
   const [editModalVisible, setEditModalVisible] = useState(false);
@@ -136,6 +212,12 @@ export default function ClientDetails() {
     InvoiceItem[]
   >([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const sortedInvoices = useMemo(
+    () => activeTab === "invoices"
+      ? [...invoices].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      : [],
+    [activeTab, invoices],
+  );
   const [selectedInvoice, setSelectedInvoice] = useState<Invoice | null>(null);
   const [editSelectedInvoice, setEditSelectedInvoice] = useState(false);
   const [editSelectedInvoiceItem, setEditSelectedInvoiceItem] =
@@ -173,20 +255,6 @@ export default function ClientDetails() {
   );
   const [showInvoiceDatePicker, setShowInvoiceDatePicker] = useState(false);
 
-  const normalizeBandName = (value: string) => value.trim().toLocaleLowerCase();
-  const matchesBandSearch = (bandName: string, search: string) => {
-    const normalize = (value: string) =>
-      value
-        .toLocaleLowerCase()
-        .normalize("NFC")
-        .replace(/[،,؛;.!؟?]+/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-    const searchWords = normalize(search).split(" ").filter(Boolean);
-    const normalizedBandName = normalize(bandName);
-    return searchWords.every((word) => normalizedBandName.includes(word));
-  };
-
   const [paymentsModalVisible, setPaymentsModalVisible] = useState(false);
   const [editPaymentModalVisible, setEditPaymentModalVisible] = useState(false);
   const [editPayment, setEditPayment] = useState<any>(null);
@@ -216,55 +284,191 @@ export default function ClientDetails() {
         setBands(fetchedBands);
       } catch (err) {
         console.error("Error fetching items:", err);
+        Alert.alert("تعذر تحميل أصناف العميل", formatErrorForUser(err));
       }
     };
 
-    void runWithLoading("جاري تحميل الأصناف...", fetchBands);
+    // Initial reads stay in the background so a slow Firestore response does
+    // not leave a full-screen modal blocking every client action.
+    void fetchBands();
   }, [clientId, user, runWithLoading]);
 
-  // Load the catalog from local persistent storage. Existing client items are
-  // scanned only when this device has no saved catalog yet.
   useEffect(() => {
-    if (!user) return;
+    if (!catalogVisible) return;
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      setCatalogVisible(false);
+      return true;
+    });
+    return () => subscription.remove();
+  }, [catalogVisible]);
+
+  // Load the root-level shared catalog. Client items are scanned only until
+  // the one-time seed marker is written for this account.
+  useEffect(() => {
+    if (!user || activeTab !== "bands") return;
+
+    let cancelled = false;
+    void AsyncStorage.getItem(`itemCatalog:${user.uid}`).then((cachedCatalog) => {
+      if (!cancelled && cachedCatalog) {
+        setCatalogBands(JSON.parse(cachedCatalog) as Band[]);
+      }
+    }).catch((error) => {
+      console.warn("Could not read the local item catalog cache:", error);
+    });
 
     const fetchCatalog = async () => {
-      const cacheKey = `itemCatalog:${user.uid}`;
       try {
-        const cachedCatalog = await AsyncStorage.getItem(cacheKey);
-        if (cachedCatalog) {
-          const parsed = JSON.parse(cachedCatalog) as Band[];
-          setCatalogBands(parsed);
+        const cachedCatalog = await AsyncStorage.getItem(`itemCatalog:${user.uid}`);
+        const parsedCache = cachedCatalog ? JSON.parse(cachedCatalog) as Band[] : null;
+        if (parsedCache) setCatalogBands(parsedCache);
+
+        const catalogCollection = collection(db, "قائمة البنود");
+        const markerRef = doc(catalogCollection, getCatalogMarkerId(user.uid));
+        const markerSnapshot = await getDoc(markerRef);
+        const markerRevision = Number(markerSnapshot.data()?.revision || 0);
+        const cachedRevision = Number(
+          await AsyncStorage.getItem(getCatalogRevisionKey(user.uid)) || -1,
+        );
+        if (
+          markerSnapshot.exists() &&
+          markerSnapshot.data().seedComplete === true &&
+          parsedCache &&
+          cachedRevision === markerRevision
+        ) {
+          await AsyncStorage.removeItem(`itemCatalogSyncWarning:${user.uid}`);
           return;
         }
-      } catch (err) {
-        console.warn("Could not read cached item catalog:", err);
-      }
 
-      try {
-        const clientsSnapshot = await getDocs(
-          query(collection(db, "clients"), where("userId", "==", user.uid)),
+        const snapshot = await getDocs(
+          query(catalogCollection, where("userId", "==", user.uid)),
         );
-        const itemSnapshots = await Promise.all(
-          clientsSnapshot.docs.map((client) =>
-            getDocs(collection(db, "clients", client.id, "items")),
-          ),
-        );
-        const uniqueBands = new Map<string, Band>();
-        itemSnapshots.forEach((snapshot) => snapshot.docs.forEach((itemDoc) => {
-          const data = itemDoc.data() as Omit<Band, "id">;
-          const key = normalizeBandName(data.name || "");
-          if (key && !uniqueBands.has(key)) uniqueBands.set(key, { id: itemDoc.id, ...data });
-        }));
-        const loadedCatalog = Array.from(uniqueBands.values());
+        const catalogMap = new Map<string, Band>();
+        snapshot.docs.forEach((catalogDoc) => {
+          const data = catalogDoc.data();
+          if (data.catalogMeta === true) return;
+          const band = { id: catalogDoc.id, ...(data as Omit<Band, "id">) };
+          const key = normalizeBandName(band.name || "");
+          if (key) catalogMap.set(key, band);
+        });
+
+        const hasCompletedSeed = snapshot.docs.some((catalogDoc) => catalogDoc.data().seedComplete === true);
+        if (!hasCompletedSeed) {
+          const clientsSnapshot = await getDocs(
+            query(collection(db, "clients"), where("userId", "==", user.uid)),
+          );
+          const itemSnapshots = [] as Awaited<ReturnType<typeof getDocs>>[];
+          for (let index = 0; index < clientsSnapshot.docs.length; index += 10) {
+            const clientChunk = clientsSnapshot.docs.slice(index, index + 10);
+            itemSnapshots.push(...await Promise.all(
+              clientChunk.map((client) =>
+                getDocs(collection(db, "clients", client.id, "items")),
+              ),
+            ));
+            await yieldToUI();
+          }
+          const missingBands = new Map<string, Omit<Band, "id">>();
+          itemSnapshots.forEach((itemSnapshot) => itemSnapshot.docs.forEach((itemDoc) => {
+            const data = itemDoc.data() as Omit<Band, "id">;
+            const key = normalizeBandName(data.name || "");
+            if (key && !catalogMap.has(key) && !missingBands.has(key)) {
+              missingBands.set(key, data);
+            }
+          }));
+
+          const missingEntries = Array.from(missingBands.entries());
+          for (let index = 0; index < missingEntries.length; index += 450) {
+            const batch = writeBatch(db);
+            missingEntries.slice(index, index + 450).forEach(([key, data]) => {
+              const catalogId = getCatalogDocId(user.uid, key);
+              batch.set(doc(catalogCollection, catalogId), { ...data, userId: user.uid });
+              catalogMap.set(key, { id: catalogId, ...data });
+            });
+            await batch.commit();
+            await yieldToUI();
+          }
+
+          await setDoc(markerRef, {
+            userId: user.uid,
+            catalogMeta: true,
+            seedComplete: true,
+            revision: markerRevision + 1,
+          }, { merge: true });
+        }
+
+        const loadedCatalog = Array.from(catalogMap.values());
         setCatalogBands(loadedCatalog);
-        await AsyncStorage.setItem(cacheKey, JSON.stringify(loadedCatalog));
+        await AsyncStorage.setItem(`itemCatalog:${user.uid}`, JSON.stringify(loadedCatalog));
+        await AsyncStorage.setItem(
+          getCatalogRevisionKey(user.uid),
+          String(hasCompletedSeed ? markerRevision : markerRevision + 1),
+        );
+        await AsyncStorage.removeItem(`itemCatalogSyncWarning:${user.uid}`);
       } catch (err) {
-        console.error("Error building item catalog cache:", err);
+        console.error("Error loading item catalog:", err);
+        try {
+          const legacy = await AsyncStorage.getItem(`itemCatalog:${user.uid}`);
+          if (legacy) {
+            setCatalogBands(JSON.parse(legacy) as Band[]);
+            const warningKey = `itemCatalogSyncWarning:${user.uid}`;
+            if (await AsyncStorage.getItem(warningKey) !== "shown") {
+              Alert.alert(
+                "قائمة البنود غير متزامنة",
+                `تُعرض النسخة المحفوظة على هذا الجهاز، لكن Firestore رفض الوصول للمجموعة الجديدة. انشري القواعد المحدّثة حتى تظهر القائمة على الأجهزة الأخرى.\n\n${formatErrorForUser(err)}`,
+              );
+              await AsyncStorage.setItem(warningKey, "shown");
+            }
+            return;
+          }
+
+          // Keep the list usable on this device if the new root collection is
+          // not yet allowed by deployed Firestore rules.
+          const clientsSnapshot = await getDocs(
+            query(collection(db, "clients"), where("userId", "==", user.uid)),
+          );
+          const itemSnapshots = [] as Awaited<ReturnType<typeof getDocs>>[];
+          for (let index = 0; index < clientsSnapshot.docs.length; index += 10) {
+            const clientChunk = clientsSnapshot.docs.slice(index, index + 10);
+            itemSnapshots.push(...await Promise.all(
+              clientChunk.map((client) =>
+                getDocs(collection(db, "clients", client.id, "items")),
+              ),
+            ));
+            await yieldToUI();
+          }
+          const uniqueBands = new Map<string, Band>();
+          itemSnapshots.forEach((snapshot) => snapshot.docs.forEach((itemDoc) => {
+            const data = itemDoc.data() as Omit<Band, "id">;
+            const key = normalizeBandName(data.name || "");
+            if (key && !uniqueBands.has(key)) uniqueBands.set(key, { id: itemDoc.id, ...data });
+          }));
+          const cachedBands = Array.from(uniqueBands.values());
+          setCatalogBands(cachedBands);
+          await AsyncStorage.setItem(`itemCatalog:${user.uid}`, JSON.stringify(cachedBands));
+          const warningKey = `itemCatalogSyncWarning:${user.uid}`;
+          if (await AsyncStorage.getItem(warningKey) !== "shown") {
+            Alert.alert(
+              "قائمة البنود غير متزامنة",
+              `تم جمع البنود الحالية لهذا الجهاز فقط. انشري القواعد المحدّثة لتخزينها في مجموعة قائمة البنود على Firestore.\n\n${formatErrorForUser(err)}`,
+            );
+            await AsyncStorage.setItem(warningKey, "shown");
+          }
+        } catch (fallbackError) {
+          console.error("Could not load a local item catalog fallback:", fallbackError);
+          Alert.alert("تعذر تحميل قائمة البنود", formatErrorForUser(err));
+        }
       }
     };
 
-    void runWithLoading("جاري تحميل قائمة الأصناف...", fetchCatalog);
-  }, [user, runWithLoading]);
+    // Let the client screen become interactive first. If the user switches to
+    // invoices, cancel before starting the one-time catalog sync/seed.
+    const timer = setTimeout(() => {
+      if (!cancelled) void fetchCatalog();
+    }, 1200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [activeTab, user]);
 
   // Function to change arabic numbers to english (in price of band)
   function arabicToEnglishNumbers(str: string) {
@@ -289,55 +493,91 @@ export default function ClientDetails() {
         setInvoices(fetchedInvoices);
       } catch (err) {
         console.error("Error fetching invoices:", err);
+        Alert.alert("تعذر تحميل الفواتير", formatErrorForUser(err));
       }
     };
 
-    void runWithLoading("جاري تحميل الفواتير...", fetchInvoices);
+    void fetchInvoices();
   }, [clientId, user, runWithLoading]);
 
   // add band
   const addBand = async () => {
-    if (!newBandName || !newBandPrice || !clientId) return;
-    const bandKey = normalizeBandName(newBandName);
+    const bandName = newBandNameRef.current.trim();
+    if (!bandName || !newBandPrice || !clientId) return;
+    const bandKey = normalizeBandName(bandName);
     if (bands.some((band) => normalizeBandName(band.name) === bandKey)) {
       Alert.alert("البند موجود", "هذا البند موجود بالفعل لدى هذا العميل.");
       return;
     }
     const newBand = {
-      name: newBandName,
+      name: bandName,
       price: parseFloat(arabicToEnglishNumbers(newBandPrice)),
       type: newBandType,
     };
     if (newBand.type === undefined) {
       delete newBand.type;
     }
-    const docRef = await addDoc(
-      collection(db, "clients", clientId, "items"),
-      newBand,
-    );
+    const catalogId = user ? getCatalogDocId(user.uid, bandKey) : "";
+    const clientItemRef = doc(collection(db, "clients", clientId, "items"));
+    let catalogSyncError: unknown;
+    if (user) {
+      const batch = writeBatch(db);
+      batch.set(clientItemRef, newBand);
+      batch.set(doc(db, "قائمة البنود", catalogId), { ...newBand, userId: user.uid }, { merge: true });
+      batch.set(
+        doc(db, "قائمة البنود", getCatalogMarkerId(user.uid)),
+        { userId: user.uid, catalogMeta: true, revision: increment(1) },
+        { merge: true },
+      );
+      try {
+        await batch.commit();
+        await bumpCachedCatalogRevision(user.uid);
+      } catch (error) {
+        const code = (error as { code?: string })?.code;
+        if (code !== "permission-denied") throw error;
+        // Keep the client's item safe even if the new shared-catalog path is
+        // not yet allowed by the deployed Firestore rules.
+        await setDoc(clientItemRef, newBand);
+        catalogSyncError = error;
+      }
+    } else {
+      await setDoc(clientItemRef, newBand);
+    }
+    const docRef = clientItemRef;
     setBands([...bands, { id: docRef.id, ...newBand }]);
-    setNewBandName("");
+    newBandNameRef.current = "";
+    bandNameInputRef.current?.setNativeProps({ text: "" });
+    if (catalogSearchTimerRef.current) clearTimeout(catalogSearchTimerRef.current);
+    setCatalogSearchTerm("");
     setNewBandPrice("");
     setNewBandType(undefined);
     setCatalogVisible(false);
-    setCatalogBands((previous) => {
-      const key = newBand.name.trim().toLocaleLowerCase();
-      const existingIndex = previous.findIndex(
-        (band) => band.name.trim().toLocaleLowerCase() === key,
-      );
-      if (existingIndex < 0) return [...previous, { id: docRef.id, ...newBand }];
-      return previous;
-    });
     if (user) {
-      const nextCatalog = catalogBands.some((band) => normalizeBandName(band.name) === bandKey)
-        ? catalogBands
-        : [...catalogBands, { id: docRef.id, ...newBand }];
+      const nextCatalog = [
+        ...catalogBands.filter((band) => normalizeBandName(band.name) !== bandKey),
+        { id: catalogId, ...newBand },
+      ];
+      setCatalogBands((previous) => {
+        const nextBand = { id: catalogId, ...newBand };
+        return previous.some((band) => normalizeBandName(band.name) === bandKey)
+          ? previous.map((band) => normalizeBandName(band.name) === bandKey ? nextBand : band)
+          : [...previous, nextBand];
+      });
       await AsyncStorage.setItem(`itemCatalog:${user.uid}`, JSON.stringify(nextCatalog)).catch(() => {});
+      if (catalogSyncError) {
+        Alert.alert(
+          "تمت إضافة البند للعميل",
+          `تم حفظه عند هذا العميل وعلى هذا الجهاز، لكن تعذرت مزامنته مع القائمة المشتركة.\n\n${formatErrorForUser(catalogSyncError)}`,
+        );
+      }
     }
   };
 
   const selectCatalogBand = (band: Band) => {
-    setNewBandName(band.name);
+    newBandNameRef.current = band.name;
+    bandNameInputRef.current?.setNativeProps({ text: band.name });
+    if (catalogSearchTimerRef.current) clearTimeout(catalogSearchTimerRef.current);
+    setCatalogSearchTerm(band.name);
     setNewBandPrice(String(band.price));
     setNewBandType(band.type);
     setCatalogVisible(false);
@@ -390,6 +630,27 @@ export default function ClientDetails() {
         });
         await batch.commit();
       }
+      try {
+        const catalogBatch = writeBatch(db);
+        catalogBatch.set(
+          doc(db, "قائمة البنود", getCatalogDocId(user.uid, newKey)),
+          { ...updated, userId: user.uid },
+          { merge: true },
+        );
+        catalogBatch.set(
+          doc(db, "قائمة البنود", getCatalogMarkerId(user.uid)),
+          { userId: user.uid, catalogMeta: true, revision: increment(1) },
+          { merge: true },
+        );
+        await catalogBatch.commit();
+        await bumpCachedCatalogRevision(user.uid);
+      } catch (catalogError) {
+        console.error("Could not sync edited item to shared catalog:", catalogError);
+        Alert.alert(
+          "تم تعديل بند العميل",
+          `تعذرت مزامنة التعديل مع قائمة البنود المشتركة.\n\n${formatErrorForUser(catalogError)}`,
+        );
+      }
       setBands((previous) =>
         previous.map((band) =>
           normalizeBandName(band.name) === oldKey
@@ -404,11 +665,20 @@ export default function ClientDetails() {
             : item,
         ),
       );
+      const editedCatalogBand = { id: getCatalogDocId(user.uid, newKey), ...updated };
+      const editedCatalog = [...catalogBands];
+      const matchingIndex = editedCatalog.findIndex(
+        (band) => normalizeBandName(band.name) === newKey,
+      );
+      if (matchingIndex >= 0) editedCatalog[matchingIndex] = editedCatalogBand;
+      else editedCatalog.push(editedCatalogBand);
+      setCatalogBands(editedCatalog);
+      await AsyncStorage.setItem(`itemCatalog:${user.uid}`, JSON.stringify(editedCatalog)).catch(() => {});
       setEditModalVisible(false);
       setEditBandData(null);
     } catch (error) {
       console.error("Error updating catalog band:", error);
-      Alert.alert("تعذر التعديل", "لم نتمكن من تحديث البند. حاولي مرة أخرى.");
+      Alert.alert("تعذر تعديل البند", formatErrorForUser(error));
     } finally {
       setSavingEditedBand(false);
     }
@@ -419,52 +689,27 @@ export default function ClientDetails() {
     if (!user) return;
     const bandKey = normalizeBandName(band.name);
     try {
-      const clientsSnapshot = await getDocs(
-        query(collection(db, "clients"), where("userId", "==", user.uid)),
+      const catalogBatch = writeBatch(db);
+      catalogBatch.delete(doc(db, "قائمة البنود", getCatalogDocId(user.uid, bandKey)));
+      catalogBatch.set(
+        doc(db, "قائمة البنود", getCatalogMarkerId(user.uid)),
+        { userId: user.uid, catalogMeta: true, revision: increment(1) },
+        { merge: true },
       );
-      const itemSnapshots = await Promise.all(
-        clientsSnapshot.docs.map((client) =>
-          getDocs(collection(db, "clients", client.id, "items")),
-        ),
-      );
-      const matchingRefs = itemSnapshots.flatMap((snapshot) =>
-        snapshot.docs
-          .filter(
-            (itemDoc) =>
-              normalizeBandName(String(itemDoc.data().name || "")) === bandKey,
-          )
-          .map((itemDoc) => itemDoc.ref),
-      );
-      for (let index = 0; index < matchingRefs.length; index += 450) {
-        const batch = writeBatch(db);
-        matchingRefs
-          .slice(index, index + 450)
-          .forEach((ref) => batch.delete(ref));
-        await batch.commit();
-      }
-      setBands((previous) =>
-        previous.filter((item) => normalizeBandName(item.name) !== bandKey),
-      );
-      setCatalogBands((previous) =>
-        previous.filter((item) => normalizeBandName(item.name) !== bandKey),
-      );
-      await AsyncStorage.setItem(
-        `itemCatalog:${user.uid}`,
-        JSON.stringify(catalogBands.filter((item) => normalizeBandName(item.name) !== bandKey)),
-      ).catch(() => {});
-      setSelectedInvoiceItems((previous) =>
-        previous.filter((item) => normalizeBandName(item.name) !== bandKey),
-      );
-      setQtyInputs((previous) => {
-        const next = { ...previous };
-        bands
-          .filter((item) => normalizeBandName(item.name) === bandKey)
-          .forEach((item) => delete next[item.id]);
-        return next;
-      });
+      await catalogBatch.commit();
+      await bumpCachedCatalogRevision(user.uid);
+      const updatedCatalog = catalogBands.filter((item) => normalizeBandName(item.name) !== bandKey);
+      setCatalogBands(updatedCatalog);
+      await AsyncStorage.setItem(`itemCatalog:${user.uid}`, JSON.stringify(updatedCatalog)).catch(() => {});
     } catch (error) {
       console.error("Error deleting catalog band:", error);
-      Alert.alert("تعذر الحذف", "لم نتمكن من حذف البند. حاولي مرة أخرى.");
+      const updatedCatalog = catalogBands.filter((item) => normalizeBandName(item.name) !== bandKey);
+      setCatalogBands(updatedCatalog);
+      await AsyncStorage.setItem(`itemCatalog:${user.uid}`, JSON.stringify(updatedCatalog)).catch(() => {});
+      Alert.alert(
+        "تعذر حذف البند من القائمة المشتركة",
+        `حُذف من قائمة هذا الجهاز فقط؛ تعذر تحديث Firestore.\n\n${formatErrorForUser(error)}`,
+      );
     }
   };
 
@@ -771,7 +1016,7 @@ export default function ClientDetails() {
       }
     } catch (error) {
       console.log(error);
-      Alert.alert("خطأ", "حدث خطأ أثناء إنشاء صورة الفاتورة");
+      Alert.alert("تعذر إنشاء صورة الفاتورة", formatErrorForUser(error));
     }
   };
 
@@ -926,7 +1171,7 @@ export default function ClientDetails() {
       Alert.alert("تم", "تمت إضافة الدفعة بنجاح ✅");
     } catch (error) {
       console.error("خطأ أثناء إضافة الدفعة:", error);
-      Alert.alert("خطأ", "تعذر إضافة الدفعة");
+      Alert.alert("تعذر إضافة الدفعة", formatErrorForUser(error));
     }
   };
   const addReturnToInvoice = async () => {
@@ -981,7 +1226,7 @@ export default function ClientDetails() {
       Alert.alert("تم", "تم تسجيل المرتجع وتحديث المديونية");
     } catch (error) {
       console.error("Error adding invoice return", error);
-      Alert.alert("خطأ", "تعذر تسجيل المرتجع");
+      Alert.alert("تعذر تسجيل المرتجع", formatErrorForUser(error));
     }
   };
 
@@ -1117,7 +1362,7 @@ export default function ClientDetails() {
       Alert.alert("تم", "تم ترحيل المتبقي للفاتورة الأخيرة ✅");
     } catch (err) {
       console.error("خطأ أثناء الترحيل:", err);
-      Alert.alert("خطأ", "تعذر الترحيل");
+      Alert.alert("تعذر ترحيل المتبقي", formatErrorForUser(err));
     }
   };
 
@@ -1190,7 +1435,7 @@ export default function ClientDetails() {
       Alert.alert("تم", "تم حذف الدفعة بنجاح ✅");
     } catch (error) {
       console.error("خطأ أثناء حذف الدفعة:", error);
-      Alert.alert("خطأ", "تعذر حذف الدفعة");
+      Alert.alert("تعذر حذف الدفعة", formatErrorForUser(error));
     }
   };
 
@@ -1246,7 +1491,7 @@ export default function ClientDetails() {
       Alert.alert("تم", "تم تعديل الدفعة بنجاح ✅");
     } catch (error) {
       console.error("خطأ أثناء تعديل الدفعة:", error);
-      Alert.alert("خطأ", "تعذر تعديل الدفعة");
+      Alert.alert("تعذر تعديل الدفعة", formatErrorForUser(error));
     }
   };
 
@@ -1586,7 +1831,7 @@ export default function ClientDetails() {
               الأصناف
             </Text>
           </TouchableOpacity>
-          <TouchableOpacity onPress={() => setActiveTab("invoices")}>
+          <TouchableOpacity onPress={() => { setCatalogVisible(false); setActiveTab("invoices"); }}>
             <Text style={activeTab === "invoices" ? styles.activeTab : styles.tab}>
               الفواتير
             </Text>
@@ -1621,13 +1866,17 @@ export default function ClientDetails() {
             >
               <Ionicons name="search" size={20} color="#34699A" />
               <TextInput
+                ref={bandNameInputRef}
                 placeholder="ابحث عن بند محفوظ أو اكتب اسم بند جديد"
                 placeholderTextColor="#000"
-                value={newBandName}
                 onFocus={() => setCatalogVisible(true)}
                 onChangeText={(value) => {
-                  setNewBandName(value);
+                  newBandNameRef.current = value;
                   setCatalogVisible(true);
+                  if (catalogSearchTimerRef.current) clearTimeout(catalogSearchTimerRef.current);
+                  catalogSearchTimerRef.current = setTimeout(() => {
+                    setCatalogSearchTerm(value);
+                  }, 120);
                 }}
                 style={{ flex: 1, paddingVertical: 4, paddingHorizontal: 8, color: "#000", textAlign: "right" }}
               />
@@ -1637,12 +1886,18 @@ export default function ClientDetails() {
               <View
                 style={{ maxHeight: 170, marginTop: -8, marginBottom: 8, borderWidth: 1, borderColor: "#d1d5db", borderRadius: 8, backgroundColor: "white" }}
               >
+                <View style={{ flexDirection: "row", justifyContent: "flex-start", paddingHorizontal: 8, paddingVertical: 4, borderBottomWidth: 1, borderColor: "#eee" }}>
+                  <TouchableOpacity
+                    accessibilityRole="button"
+                    accessibilityLabel="إغلاق اقتراحات البنود"
+                    onPress={() => setCatalogVisible(false)}
+                    style={{ paddingHorizontal: 10, paddingVertical: 4 }}
+                  >
+                    <Text style={{ color: "#34699A", fontWeight: "700" }}>إغلاق ×</Text>
+                  </TouchableOpacity>
+                </View>
                 <FlatList
-                  data={catalogBands.filter(
-                    (band) =>
-                      !bands.some((clientBand) => normalizeBandName(clientBand.name) === normalizeBandName(band.name)) &&
-                      matchesBandSearch(band.name, newBandName),
-                  )}
+                  data={filteredCatalogSuggestions}
                   keyboardShouldPersistTaps="always"
                   keyExtractor={(item, index) => `${item.id}-suggestion-${index}`}
                   ListEmptyComponent={<Text style={{ color: "#555", textAlign: "center", padding: 12 }}>مفيش بنود متاحة للاختيار</Text>}
@@ -1655,7 +1910,7 @@ export default function ClientDetails() {
                       <TouchableOpacity onPress={() => { setEditBandData(item); setEditName(item.name); setEditPrice(String(item.price)); setEditType(item.type); setEditModalVisible(true); }} style={{ padding: 7, backgroundColor: "#ebbf24", borderRadius: 6 }}>
                         <Text style={{ color: "#000" }}>تعديل</Text>
                       </TouchableOpacity>
-                      <TouchableOpacity onPress={() => Alert.alert("تأكيد حذف البند", "سيُحذف «" + item.name + "» من بنود كل العملاء. الفواتير السابقة ستظل كما هي.", [
+                      <TouchableOpacity onPress={() => Alert.alert("تأكيد حذف البند", "سيُحذف «" + item.name + "» من القائمة المشتركة فقط. البنود الموجودة عند العملاء والفواتير السابقة ستظل كما هي.", [
                         { text: "إلغاء", style: "cancel" },
                         { text: "حذف", style: "destructive", onPress: () => runWithLoading("جاري حذف الصنف من القائمة...", () => deleteCatalogBand(item)) },
                       ])} style={{ marginLeft: 6, padding: 7, backgroundColor: "#8C1007", borderRadius: 6 }}>
@@ -1706,9 +1961,7 @@ export default function ClientDetails() {
             style={{ flex: 1 }}
             nestedScrollEnabled
             keyboardShouldPersistTaps="handled"
-            data={bands.filter((band) =>
-              matchesBandSearch(band.name, searchTerm),
-            )}
+            data={filteredClientBands}
             keyExtractor={(item) => item.id}
             renderItem={({ item: band }) => {
               const existing = selectedInvoiceItems.find(
@@ -1795,7 +2048,11 @@ export default function ClientDetails() {
                             {
                               text: "حذف",
                               style: "destructive",
-                              onPress: () => runWithLoading("جاري حذف الصنف من القائمة...", () => deleteCatalogBand(band)),
+                              onPress: () => runWithLoading("جاري حذف الصنف...", async () => {
+                                await deleteDoc(doc(db, "clients", clientId, "items", band.id));
+                                setBands((previous) => previous.filter((item) => item.id !== band.id));
+                                setQtyInputs((previous) => { const next = { ...previous }; delete next[band.id]; return next; });
+                              }),
                             },
                           ],
                         );
@@ -2179,11 +2436,7 @@ export default function ClientDetails() {
 
           <FlatList
             style={{ flex: 1 }}
-            data={[...invoices].sort((a, b) => {
-              const dateA = a.createdAt || 0;
-              const dateB = b.createdAt || 0;
-              return dateB - dateA;
-            })}
+            data={sortedInvoices}
             keyExtractor={(item) => item.id}
             renderItem={({ item }) => (
               <TouchableOpacity
@@ -2225,9 +2478,7 @@ export default function ClientDetails() {
               style={[styles.input, { marginVertical: 0, marginBottom: 10 }]}
             />
             <FlatList
-              data={catalogBands.filter((band) =>
-                matchesBandSearch(band.name, catalogManagementSearch),
-              )}
+              data={filteredCatalogManagement}
               keyboardShouldPersistTaps="handled"
               keyExtractor={(item, index) => `${item.id}-manage-${index}`}
               ListEmptyComponent={<Text style={{ color: "#555", textAlign: "center", padding: 16 }}>مفيش بنود محفوظة</Text>}
@@ -2253,7 +2504,7 @@ export default function ClientDetails() {
                     onPress={() =>
                       Alert.alert(
                         "تأكيد حذف البند",
-                        "سيُحذف «" + item.name + "» من بنود كل العملاء. الفواتير السابقة ستظل كما هي.",
+                        "سيُحذف «" + item.name + "» من القائمة المشتركة فقط. البنود الموجودة عند العملاء والفواتير السابقة ستظل كما هي.",
                         [
                           { text: "إلغاء", style: "cancel" },
                           {

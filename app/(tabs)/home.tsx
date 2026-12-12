@@ -25,6 +25,8 @@ import { useAuth } from "../../context/AuthContext";
 import { useLoading } from "../../context/LoadingContext";
 import { styles } from "../../style/styles";
 import { db } from "../firebase/firebase";
+import { formatErrorForUser } from "../utils/errorHandling";
+import { matchesSearchText } from "../utils/search";
 interface Client {
   id: string;
   name: string;
@@ -33,18 +35,9 @@ interface Client {
   hasRemaining?: boolean;
   remainingAmount?: number;
 }
-interface InvoiceData {
-  createdAt: number;
-  remaining: number;
-  number: string;
-  date: string;
-  items: any[];
-  payments: any[];
-  total: number;
-}
-
 // تظل القيمة موجودة عند الرجوع من شاشة العميل في نفس جلسة التطبيق.
 let savedHomeScrollOffset = 0;
+let savedHomeSearch = "";
 
 const Home = () => {
   const { user } = useAuth();
@@ -53,15 +46,32 @@ const Home = () => {
   const { search: restoredSearch } = useLocalSearchParams<{ search?: string }>();
 
   const [clients, setClients] = useState<Client[]>([]);
-  const [filteredClients, setFilteredClients] = useState<Client[]>([]);
   const [name, setName] = useState("");
   const [country, setCountry] = useState("");
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(() => savedHomeSearch || (typeof restoredSearch === "string" ? restoredSearch : ""));
   const [editingId, setEditingId] = useState<string | null>(null);
   const hasLoaded = useRef(false);
   const clientsListRef = useRef<FlatList<Client>>(null);
   const [loading, setLoading] = useState(true);
   const pendingRestoreOffset = useRef<number | null>(null);
+  const hasInitializedSearch = useRef(false);
+  const lastRouteSearch = useRef<string | undefined>(undefined);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!hasInitializedSearch.current) {
+        savedHomeSearch = typeof restoredSearch === "string" ? restoredSearch : savedHomeSearch;
+        hasInitializedSearch.current = true;
+      } else if (
+        typeof restoredSearch === "string" &&
+        restoredSearch !== lastRouteSearch.current
+      ) {
+        savedHomeSearch = restoredSearch;
+      }
+      lastRouteSearch.current = typeof restoredSearch === "string" ? restoredSearch : undefined;
+      setSearch(savedHomeSearch);
+    }, [restoredSearch]),
+  );
 
   useFocusEffect(
     useCallback(() => {
@@ -70,9 +80,7 @@ const Home = () => {
       }
     }, []),
   );
-  useEffect(() => {
-    if (typeof restoredSearch === "string") setSearch(restoredSearch);
-  }, [restoredSearch]);
+  // The restored value is consumed by the search state initializer.
 
   // useEffect(() => {
   //   if (
@@ -108,8 +116,7 @@ const Home = () => {
     }, []),
   );
 
-const [error,setError]=useState("")
-  const loadClients = async () => {
+  const loadClients = useCallback(async () => {
     if (!user) return;
 
     try {
@@ -139,12 +146,12 @@ const [error,setError]=useState("")
       clientsData.sort((a, b) => a.name.localeCompare(b.name, "ar"));
       setClients(clientsData);
     } catch (err) {
-      setError("خطأ في تحميل العملاء")
       console.error("Error loading clients", err);
+      Alert.alert("تعذر تحميل العملاء", formatErrorForUser(err));
     } finally {
       setLoading(false);
     }
-  };
+  }, [user]);
 
 
   useEffect(() => {
@@ -156,7 +163,7 @@ const [error,setError]=useState("")
       void runWithLoading("جاري تحميل العملاء...", loadClients);
       hasLoaded.current = true;
     }
-  }, [user, runWithLoading]);
+  }, [user, router, runWithLoading, loadClients]);
 
   const saveClient = async () => {
     console.log(
@@ -213,7 +220,7 @@ const [error,setError]=useState("")
       setCountry("");
     } catch (err) {
       console.error("❌ Error saving client", err);
-      Alert.alert("خطأ", "حدث خطأ أثناء الحفظ");
+      Alert.alert("تعذر حفظ العميل", formatErrorForUser(err));
     }
   };
 
@@ -251,27 +258,16 @@ const [error,setError]=useState("")
             console.log("✅ deleted client", id);
           } catch (err) {
             console.error("❌ Error deleting client", err);
-            Alert.alert("خطأ", "حدث خطأ أثناء حذف العميل");
+            Alert.alert("تعذر حذف العميل", formatErrorForUser(err));
           }
         }),
       },
     ]);
   };
 
-  useEffect(() => {
-    if (!search.trim()) {
-      setFilteredClients(clients);
-    } else {
-      const lower = search.toLowerCase();
-      setFilteredClients(
-        clients.filter(
-          (c) =>
-            c.name.toLowerCase().includes(lower) ||
-            c.country.toLowerCase().includes(lower),
-        ),
-      );
-    }
-  }, [search, clients]);
+  const filteredClients = !search.trim()
+    ? clients
+    : clients.filter((client) => matchesSearchText(`${client.name} ${client.country}`, search));
 
   const startEditing = (c: Client) => {
     setEditingId(c.id);
@@ -329,7 +325,10 @@ const [error,setError]=useState("")
             placeholder="ابحث بالأسم او البلد ..."
             placeholderTextColor="#000"
             value={search}
-            onChangeText={setSearch}
+            onChangeText={(value) => {
+              savedHomeSearch = value;
+              setSearch(value);
+            }}
           />
         </View>
 

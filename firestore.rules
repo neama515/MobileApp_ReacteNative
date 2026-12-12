@@ -1,0 +1,39 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Client documents belong to the authenticated user in userId.
+    match /clients/{clientId} {
+      allow create: if request.auth != null
+                    && request.resource.data.userId == request.auth.uid;
+
+      allow read, update, delete: if request.auth != null
+                                  && resource.data.userId == request.auth.uid;
+
+      // Client subcollections (items, invoices, draftInvoice, etc.).
+      match /{subCollection}/{docId} {
+        allow read, write: if request.auth != null
+                           && get(/databases/$(database)/documents/clients/$(clientId)).data.userId == request.auth.uid;
+      }
+    }
+
+    // Firestore Rules paths URL-encode the non-ASCII collection name "قائمة البنود".
+    // Every item and the user's seed marker carry their owner's uid in userId.
+    match /%D9%82%D8%A7%D8%A6%D9%85%D8%A9%20%D8%A7%D9%84%D8%A8%D9%86%D9%88%D8%AF/{itemId} {
+      // Allow checking the caller's own seed-marker document even before it exists.
+      allow get: if request.auth != null
+                 && itemId == request.auth.uid;
+      allow get: if request.auth != null
+                 && resource.data.userId == request.auth.uid;
+      allow list: if request.auth != null
+                  && resource.data.userId == request.auth.uid;
+      allow delete: if request.auth != null
+                    && resource.data.userId == request.auth.uid;
+      allow create: if request.auth != null
+                    && request.resource.data.userId == request.auth.uid;
+      allow update: if request.auth != null
+                    && resource.data.userId == request.auth.uid
+                    && request.resource.data.userId == request.auth.uid;
+    }
+  }
+}

@@ -1,8 +1,9 @@
 import { useRouter } from "expo-router";
 import React from "react";
-import { I18nManager, Text, TouchableOpacity, View } from "react-native";
+import { Alert, I18nManager, Text, TouchableOpacity, View } from "react-native";
 import { useAuth } from "../../context/AuthContext";
 import { styles } from "../../style/styles";
+import { formatErrorForUser } from "../utils/errorHandling";
 
 
 I18nManager.allowRTL(false);
@@ -13,10 +14,11 @@ export default function Home() {
 
   const handleLogout = async () => {
     try {
-      await logout();
+      if (!await logout()) return;
       router.replace("/");
     } catch (error) {
       console.error("Logout error:", error);
+      Alert.alert("تعذر تسجيل الخروج", formatErrorForUser(error));
     }
   };
 

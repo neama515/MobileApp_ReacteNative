@@ -10,6 +10,7 @@ import {
 } from "react-native";
 import { AuthContext } from "../context/AuthContext";
 import { styles } from "../style/styles";
+import { formatErrorForUser } from "./utils/errorHandling";
 
 export default function SignUp() {
   const [email, setEmail] = useState("");
@@ -22,12 +23,12 @@ export default function SignUp() {
 
   const handleSignUp = async () => {
     try {
-      await register(email, password);
+      if (!await register(email, password)) return;
       Alert.alert("تم", "تم إنشاء الحساب بنجاح 🎉", [
         { text: "موافق", onPress: () => router.replace("/") },
       ]);
     } catch (error: any) {
-      Alert.alert("خطأ", error.message);
+      Alert.alert("تعذر إنشاء الحساب", formatErrorForUser(error));
     }
   };
 
